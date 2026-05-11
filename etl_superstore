@@ -1,0 +1,193 @@
+# ============================================================
+#  ETL - Superstore Sales Dataset
+#  Autor: Diego Herrera Vera
+#  Descripción: Limpieza, transformación y carga a MySQL
+# ============================================================
+
+import pandas as pd
+from sqlalchemy import create_engine, text
+
+# ─────────────────────────────────────────────
+# CONFIGURACIÓN
+# ─────────────────────────────────────────────
+CSV_PATH = "C:/Users/diego/OneDrive/Desktop/PROYECTO/Sample - Superstore.csv"
+DB_USER    = "root"                       # tu usuario MySQL
+DB_PASS    = "root1234"               # tu contraseña MySQL
+DB_HOST    = "localhost"
+DB_NAME    = "superstore"                
+
+# ─────────────────────────────────────────────
+# 1. CARGA DEL CSV
+# ─────────────────────────────────────────────
+print("Cargando CSV...")
+df = pd.read_csv(CSV_PATH, encoding="latin1")
+print(f"   {len(df)} filas cargadas · {df.shape[1]} columnas")
+
+# ─────────────────────────────────────────────
+# 2. LIMPIEZA Y TRANSFORMACIÓN
+# ─────────────────────────────────────────────
+print("\n Limpiando datos...")
+
+# Renombrar columnas a snake_case sin espacios ni guiones
+df.columns = (
+    df.columns
+    .str.strip()
+    .str.lower()
+    .str.replace(" ", "_")
+    .str.replace("-", "_")
+)
+
+# Convertir fechas a tipo datetime
+df["order_date"] = pd.to_datetime(df["order_date"], format="%m/%d/%Y")
+df["ship_date"]  = pd.to_datetime(df["ship_date"],  format="%m/%d/%Y")
+
+# Agregar columnas derivadas útiles para el dashboard
+df["order_year"]     = df["order_date"].dt.year
+df["order_month"]    = df["order_date"].dt.month
+df["order_month_name"] = df["order_date"].dt.strftime("%B")
+df["days_to_ship"]   = (df["ship_date"] - df["order_date"]).dt.days
+df["profit_margin"]  = (df["profit"] / df["sales"]).round(4)
+
+# Redondear columnas numéricas
+df["sales"]          = df["sales"].round(2)
+df["profit"]         = df["profit"].round(2)
+df["discount"]       = df["discount"].round(2)
+df["profit_margin"]  = df["profit_margin"].round(4)
+
+# Eliminar columna innecesaria
+df.drop(columns=["row_id"], inplace=True)
+
+# Verificar resultado
+print(f"   Columnas finales: {list(df.columns)}")
+print(f"   Rango de fechas: {df['order_date'].min().date()} → {df['order_date'].max().date()}")
+print(f"   Años disponibles: {sorted(df['order_year'].unique())}")
+print(f"   Categorías: {df['category'].unique()}")
+print(f"   Regiones: {df['region'].unique()}")
+
+# ─────────────────────────────────────────────
+# 3. RESUMEN ESTADÍSTICO
+# ─────────────────────────────────────────────
+print("\n Resumen estadístico:")
+print(f"   Ventas totales:   ${df['sales'].sum():,.2f}")
+print(f"   Ganancia total:   ${df['profit'].sum():,.2f}")
+print(f"   Margen promedio:  {df['profit_margin'].mean()*100:.1f}%")
+print(f"   Órdenes únicas:   {df['order_id'].nunique()}")
+print(f"   Clientes únicos:  {df['customer_id'].nunique()}")
+print(f"   Productos únicos: {df['product_id'].nunique()}")
+
+# ─────────────────────────────────────────────
+# 4. CARGA A MYSQL
+# ─────────────────────────────────────────────
+print("\n Conectando a MySQL...")
+
+engine = create_engine(
+    f"mysql+pymysql://{DB_USER}:{DB_PASS}@{DB_HOST}/{DB_NAME}",
+    echo=False
+)
+
+# Crear base de datos si no existe
+with engine.connect() as conn:
+    conn.execute(text(f"CREATE DATABASE IF NOT EXISTS {DB_NAME}"))
+    print(f"   Base de datos '{DB_NAME}' verificada.")
+
+# Reconectar con la base de datos específica
+engine = create_engine(
+    f"mysql+pymysql://{DB_USER}:{DB_PASS}@{DB_HOST}/{DB_NAME}",
+    echo=False
+)
+
+# Cargar tabla principal
+print("   Cargando tabla 'ventas'...")
+df.to_sql(
+    name="ventas",
+    con=engine,
+    if_exists="replace",  # reemplaza si ya existe
+    index=False,
+    chunksize=500
+)
+print(f"   ✅ {len(df)} registros cargados en la tabla 'ventas'.")
+
+# ─────────────────────────────────────────────
+# 5. CREAR VISTAS PARA POWER BI
+# ─────────────────────────────────────────────
+print("\n Creando vistas SQL...")
+
+vistas = {
+
+    "vista_ventas_por_anio": """
+        CREATE OR REPLACE VIEW vista_ventas_por_anio AS
+        SELECT
+            order_year          AS anio,
+            COUNT(order_id)     AS total_ordenes,
+            ROUND(SUM(sales),2) AS ventas_totales,
+            ROUND(SUM(profit),2)AS ganancia_total,
+            ROUND(AVG(profit_margin)*100,2) AS margen_promedio_pct
+        FROM ventas
+        GROUP BY order_year
+        ORDER BY order_year;
+    """,
+
+    "vista_ventas_por_categoria": """
+        CREATE OR REPLACE VIEW vista_ventas_por_categoria AS
+        SELECT
+            category            AS categoria,
+            sub_category        AS subcategoria,
+            ROUND(SUM(sales),2) AS ventas_totales,
+            ROUND(SUM(profit),2)AS ganancia_total,
+            SUM(quantity)       AS unidades_vendidas,
+            ROUND(AVG(discount)*100,2) AS descuento_promedio_pct
+        FROM ventas
+        GROUP BY category, sub_category
+        ORDER BY ventas_totales DESC;
+    """,
+
+    "vista_ventas_por_region": """
+        CREATE OR REPLACE VIEW vista_ventas_por_region AS
+        SELECT
+            region              AS region,
+            state               AS estado,
+            ROUND(SUM(sales),2) AS ventas_totales,
+            ROUND(SUM(profit),2)AS ganancia_total,
+            COUNT(order_id)     AS total_ordenes
+        FROM ventas
+        GROUP BY region, state
+        ORDER BY ventas_totales DESC;
+    """,
+
+    "vista_ventas_mensuales": """
+        CREATE OR REPLACE VIEW vista_ventas_mensuales AS
+        SELECT
+            order_year              AS anio,
+            order_month             AS mes_num,
+            order_month_name        AS mes_nombre,
+            ROUND(SUM(sales),2)     AS ventas_totales,
+            ROUND(SUM(profit),2)    AS ganancia_total,
+            COUNT(DISTINCT order_id)AS total_ordenes
+        FROM ventas
+        GROUP BY order_year, order_month, order_month_name
+        ORDER BY order_year, order_month;
+    """,
+
+    "vista_top_productos": """
+        CREATE OR REPLACE VIEW vista_top_productos AS
+        SELECT
+            product_name            AS producto,
+            category                AS categoria,
+            ROUND(SUM(sales),2)     AS ventas_totales,
+            ROUND(SUM(profit),2)    AS ganancia_total,
+            SUM(quantity)           AS unidades_vendidas
+        FROM ventas
+        GROUP BY product_name, category
+        ORDER BY ventas_totales DESC
+        LIMIT 20;
+    """
+}
+
+with engine.connect() as conn:
+    for nombre, sql in vistas.items():
+        conn.execute(text(sql))
+        print(f"   ✅ Vista '{nombre}' creada.")
+    conn.commit()
+
+print("\n ETL completado exitosamente.")
+print("   Puedes conectar Power BI a MySQL y usar la tabla 'ventas' y las vistas.")
